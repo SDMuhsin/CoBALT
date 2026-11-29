@@ -702,6 +702,46 @@ class KernelRunner:
             out.append(cur)
         return out[:n_new]
 
+    # ---------------------------------------------- tensor-core prefill (prefill4b, llama family)
+    def prefill_fast_runner(self, max_tokens=None, **kw):
+        """The prefill4b tensor-core prefill stack (src/prefill4b/pipeline_llama.py) bound to THIS
+        runner's KV cache and sharing THIS runner's weight blobs.  It writes K/V in the decode
+        megakernel's own layout, so decode continues from it with no copy (llama + gemma3 families)."""
+        need = max_tokens or self.max_ctx
+        pf = getattr(self, "_pf4", None)
+        if pf is not None and pf.max_tokens >= need:
+            return pf
+        assert self.quantized and self.M == 1
+        if self.family == "llama":
+            from prefill4b.pipeline_llama import PrefillLlama as P
+        else:
+            from prefill4b.pipeline_gemma import PrefillGemma as P
+        self._pf4 = P(self.model_dir, self.config_dir or self.model_dir, max_tokens=need, device=self.device,
+                      kv=(self.kcache, self.vcache), blobs=self.blobs, **kw)
+        return self._pf4
+
+    def prefill_fast(self, ids, pos0=0):
+        """Fill the KV cache for `ids` with the prefill4b stack (one CUDA-graph replay after the
+        first call).  Returns the fp32 logits [1, vocab] at the LAST prompt position.
+        pos0 > 0 (llama family): append ids at positions pos0..pos0+T-1 after pos0 positions already in this
+        runner's KV cache; the stack is sized by T alone (pos0 + T is bounded by max_ctx, not by max_tokens)."""
+        if pos0:
+            assert self.family == "llama", "offset prefill (pos0 > 0) is implemented for the llama family only"
+        return self.prefill_fast_runner(len(ids)).prefill(list(ids), pos0=pos0).view(1, -1)
+
+    def generate_fast(self, prompt_ids, n_new):
+        """generate() with the prefill4b stack for the prompt."""
+        prompt_ids = list(prompt_ids)
+        T = len(prompt_ids)
+        assert T + n_new <= self.max_ctx
+        cur = int(self.prefill_fast(prompt_ids)[0].argmax())
+        out = [cur]
+        for i in range(n_new - 1):
+            _, nxt = self.step([cur], [T + i])
+            cur = int(nxt[0])
+            out.append(cur)
+        return out[:n_new]
+
     # Hook for the future mma.sync chunked-prefill kernel: replace this method
     # with a call into a second entry point that processes T tokens per launch.
     prefill_hook = None

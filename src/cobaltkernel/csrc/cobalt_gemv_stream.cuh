@@ -64,7 +64,11 @@ template <int R, int NX, int S, int PF, int BITS, class XF, class Fin>
 __device__ __forceinline__ void gemv_phase_stream(const MatDesc& d, int K, XF xf, Fin fin,
                                                   float* __restrict__ mpart, unsigned* __restrict__ mcnt,
                                                   uint8_t* __restrict__ ring_all) {
-  static_assert(CBK_BLK1632_ZF && CBK_BLK1632_BIAS, "the stream decoder assumes the shipped ZF + BIAS form");
+  // The condition must depend on a template parameter: otherwise it is evaluated at parse
+  // time and fails every DENSE4-only build (CBK_BLK1632_ZF == 0), which never instantiates
+  // this function.  `!(BITS > 0) ||` makes it dependent.
+  static_assert(!(BITS > 0) || (CBK_BLK1632_ZF && CBK_BLK1632_BIAS),
+                "the stream decoder assumes the shipped ZF + BIAS form");
   static_assert(BITS == 4, "4-bit planes only");
   using Ring = StreamRing<R, S, PF>;
   constexpr int IT = 32 * PF;                     // items per iteration

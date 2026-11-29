@@ -8,6 +8,10 @@
     python -m prod verify    <packed> [--config <hf>] [--kernel]
     python -m prod bench     <packed> [--config <hf>] [--prompt 512 --gen 128]
     python -m prod generate  <packed> [--config <hf>] --prompt "text" [-n 64]
+    python -m prod generate  <packed> --system-file sys.txt --prompt "q1" --prompt "q2"   # prompt-cached
+    python -m prod serve     <packed> [--port 8080] [--system-file sys.txt]   # llama-server-style /completion
+    python -m prod selftest  [--artifact <packed> [--kernel]]
+    python -m prod.bench_http [--server-cmd "..."]  # cached-latency client (prod serve or llama-server)
 
 `--config` is only needed when the artifact directory has no config.json beside the
 weights (the shipped overlays put it there).  Quantizing a 27B model takes hours; run it
@@ -32,7 +36,7 @@ def main(argv=None):
 
     sub.add_parser("doctor", help="check toolchain and device prerequisites")
 
-    p = sub.add_parser("recipes", help="list the shipped arms")
+    p = sub.add_parser("recipes", help="list the shipped recipes (arms)")
     p.add_argument("name", nargs="?")
     p.add_argument("--json", action="store_true")
 
@@ -55,7 +59,7 @@ def main(argv=None):
     p.add_argument("--device", default="cuda")
     p.add_argument("--dry-run", action="store_true")
 
-    p = sub.add_parser("verify", help="stage 4: check a packed artifact")
+    p = sub.add_parser("verify", help="stage 3: check a packed artifact")
     p.add_argument("artifact")
     p.add_argument("--config", default=None)
     p.add_argument("--layers", type=int, default=2)
@@ -77,9 +81,37 @@ def main(argv=None):
     p = sub.add_parser("generate", help="greedy generation from a packed artifact")
     p.add_argument("artifact")
     p.add_argument("--config", default=None)
-    p.add_argument("--prompt", required=True)
+    p.add_argument("--prompt", required=True, action="append",
+                   help="user prompt; repeat for several requests in one process (they share the cache)")
+    p.add_argument("--system-file", default=None,
+                   help="system prompt text, placed FIRST and cached (llama family): every --prompt "
+                        "reuses its KV and prefills only its own tokens")
+    p.add_argument("--no-cache", action="store_true", help="full prefill for every request")
+    p.add_argument("--warmup-lens", type=int, nargs="*", default=[32, 48, 64],
+                   help="user-prompt lengths (tokens) whose CUDA graphs are captured at start-up")
     p.add_argument("-n", "--max-new-tokens", type=int, default=64)
-    p.add_argument("--max-ctx", type=int, default=1024)
+    p.add_argument("--max-ctx", type=int, default=None,
+                   help="KV capacity (default: 4096 for llama/mistral, 1024 otherwise)")
+
+    p = sub.add_parser("serve", help="HTTP server: llama-server-compatible POST /completion (greedy, batch 1)")
+    p.add_argument("artifact", help="packed artifact directory, e.g. artifacts/biomistral-7b-blk1632_b4")
+    p.add_argument("--config", default=None,
+                   help="model config directory; only needed if the artifact has no config.json")
+    p.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 accepts remote clients)")
+    p.add_argument("--port", type=int, default=8080, help="TCP port (default 8080)")
+    p.add_argument("-c", "--ctx-size", type=int, default=4096,
+                   help="KV capacity in tokens = longest prompt + n_predict (4096 = the BioMistral window)")
+    p.add_argument("--system-file", default=None,
+                   help="optional: cache this system prompt and capture its CUDA graphs at start-up "
+                        "(the first request then already hits the cache)")
+    p.add_argument("--warmup-lens", type=int, nargs="*", default=[32, 48, 64],
+                   help="user-input lengths (tokens) whose graphs --system-file pre-captures")
+    p.add_argument("-v", "--verbose", action="store_true", help="log every HTTP request")
+
+    p = sub.add_parser("selftest", help="fast end-to-end check of the package itself")
+    p.add_argument("--artifact", default=None)
+    p.add_argument("--config", default=None)
+    p.add_argument("--kernel", action="store_true")
 
     a = ap.parse_args(argv)
 
@@ -158,11 +190,42 @@ def main(argv=None):
         return 0
 
     if a.cmd == "generate":
-        from . import CobaltModel
-        m = CobaltModel.load_pretrained(a.artifact, config_dir=a.config,
-                                        max_ctx=a.max_ctx)
-        print(m.generate_text(a.prompt, a.max_new_tokens))
+        import time
+        from . import CobaltModel, model as _model
+        mt = (_model._model_cfg(a.config or a.artifact) or {}).get("model_type")
+        llama = mt in ("llama", "mistral")
+        max_ctx = a.max_ctx or (4096 if llama else 1024)
+        m = CobaltModel.load_pretrained(a.artifact, config_dir=a.config, max_ctx=max_ctx)
+        system = open(a.system_file).read() if a.system_file else None
+        cache = (not a.no_cache) and m.fast_prefill_available
+        if not m.fast_prefill_available and not a.no_cache:
+            print(f"[prod] prompt caching is llama-family only; {mt} runs uncached "
+                  "(full prefill per request)", file=sys.stderr)
+        if cache and system is not None:
+            w = m.warmup(system, suffix_lens=a.warmup_lens)
+            print(f"[prod] system prompt cached: {w['prefix_tokens']} tokens, prefill "
+                  f"{w['prefill_ms']:.0f} ms, graph warm-up {w['capture_ms']:.0f} ms", file=sys.stderr)
+        for q in a.prompt:
+            t0 = time.perf_counter()
+            text = m.generate_text(q, a.max_new_tokens, system=system, cache_prompt=cache)
+            dt = (time.perf_counter() - t0) * 1e3
+            lr = m.last_request
+            print(f"[prod] {lr['reused']} cached + {lr['prefilled']} prefilled tokens "
+                  f"({lr['path']}), {a.max_new_tokens} generated, {dt:.0f} ms", file=sys.stderr)
+            print(text)
         return 0
+
+    if a.cmd == "serve":
+        from . import server
+        return server.serve(a.artifact, a.config, host=a.host, port=a.port, n_ctx=a.ctx_size,
+                            system_file=a.system_file, warmup_lens=a.warmup_lens,
+                            verbose=a.verbose)
+
+    if a.cmd == "selftest":
+        from . import selftest
+        argv = (["--artifact", a.artifact] if a.artifact else []) + \
+               (["--config", a.config] if a.config else []) + (["--kernel"] if a.kernel else [])
+        return selftest.main(argv)
 
     return 2
 

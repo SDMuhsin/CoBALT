@@ -111,10 +111,83 @@ def offline() -> list[str]:
     for knob in (*recipes.DIAGNOSTIC_KNOBS, "COBALT_ATTN_TC"):
         os.environ.pop(knob, None)
 
+    print("prompt cache bookkeeping (fake runner, no GPU)")
+    fails += _prefix_cache_offline()
+
+    print("serving examples (prod/examples) follow the latency protocol")
+    fails += _examples_offline()
+
     print("bpw accounting matches the format spec")
     for name, want in (("dense4", 4.1875), ("blk1632_b4", 3.1875),
                        ("blk1632_b6_oproj4", 4.1875)):
         _fail(recipes.get(name).bpw == want, f"{name} bpw == {want}", fails)
+    return fails
+
+
+def _prefix_cache_offline() -> list[str]:
+    """PrefixCache decides L, pos0 and fallbacks correctly; checked against a recording fake runner."""
+    import torch
+    from .prefix_cache import PrefixCache
+    fails: list[str] = []
+
+    class Fake:
+        def __init__(self):
+            self.kcache = torch.zeros(2, 1, 1, 64, 4); self.vcache = torch.zeros(2, 1, 1, 64, 4)
+            self.calls = []
+
+        def prefill_fast(self, ids, pos0=0):
+            self.calls.append((len(ids), pos0))
+            for i, t in enumerate(ids):             # K/V of position p := token id (checkable)
+                self.kcache[:, 0, :, pos0 + i] = t; self.vcache[:, 0, :, pos0 + i] = -t
+            return torch.zeros(1, 8)
+
+    r = Fake()
+    c = PrefixCache(r, capacity=64, budget_bytes=1 << 20, min_reuse=4)
+    sysp, a, b = list(range(1, 31)), [101, 102, 103], [201, 202]
+    c.prefill(sysp + a)
+    _fail(r.calls[-1] == (33, 0), f"cold request: full prefill ({r.calls[-1]})", fails)
+    c.prefill(sysp + b)
+    _fail(r.calls[-1] == (2, 30), f"shared system prompt: suffix only at pos0=30 ({r.calls[-1]})", fails)
+    c.prefill(sysp + b)
+    _fail(r.calls[-1] == (1, 31), f"identical request: back off one token ({r.calls[-1]})", fails)
+    c.prefill(sysp[:10] + [999] + b)
+    _fail(r.calls[-1] == (3, 10), f"partial match: prefill from the first mismatch ({r.calls[-1]})", fails)
+    c.prefill([1, 2, 77] + b)
+    _fail(r.calls[-1] == (5, 0), f"shared prefix < min_reuse: full prefill ({r.calls[-1]})", fails)
+    c.prefill(sysp); c.snapshot("sys")
+    c.prefill(list(range(500, 540)))                # another prompt evicts the live cache
+    c.prefill(sysp + a)
+    ok = (r.calls[-1] == (3, 30) and c.last["snapshot"] == "sys"
+          and torch.equal(r.kcache[0, 0, 0, :30, 0], torch.tensor(sysp, dtype=torch.float32)))
+    _fail(ok, f"snapshot restored and only the suffix prefilled ({r.calls[-1]}, {c.last})", fails)
+    c.invalidate(); c.prefill(sysp + a)
+    _fail(c.last["snapshot"] == "sys" and r.calls[-1] == (3, 30),
+          "after invalidate() the snapshot (not the dead live cache) is reused", fails)
+    c.prefill(sysp + a, reuse=False)
+    _fail(r.calls[-1] == (33, 0) and c.last["snapshot"] is None,
+          "reuse=False: full prefill even with a matching snapshot and live cache", fails)
+    c.snaps.clear(); c.invalidate(); c.prefill(sysp + a)
+    _fail(r.calls[-1] == (33, 0), "after invalidate() with no snapshot: full prefill", fails)
+    return fails
+
+
+def _examples_offline() -> list[str]:
+    """The shipped system prompt, user inputs and example requests parse and fit the protocol."""
+    import json
+    from . import bench_http as bh
+    fails: list[str] = []
+    ex = bh.EXAMPLES
+    users = bh.load_user_inputs(os.path.join(ex, "user_inputs.json"))
+    need = 1 + bh.N_WARMUP + bh.MIN_WARM
+    _fail(len(users) >= need and len(set(users)) == len(users),
+          f"{len(users)} distinct user inputs (need >= {need})", fails)
+    system = open(os.path.join(ex, "system_prompt.txt"), encoding="utf-8").read()
+    _fail(len(system) > 4000, f"system prompt present ({len(system)} chars)", fails)
+    for i in (1, 2):
+        req = json.load(open(os.path.join(ex, f"request_{i}.json"), encoding="utf-8"))
+        ok = (req.get("prompt") == system + users[i - 1] and req.get("n_predict") == bh.N_PREDICT
+              and req.get("ignore_eos") is True and req.get("cache_prompt") is True)
+        _fail(ok, f"request_{i}.json = system prompt + user input {i}, n_predict {bh.N_PREDICT}", fails)
     return fails
 
 

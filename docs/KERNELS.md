@@ -155,9 +155,9 @@ independent M=1 runs on the row-loop build — if it is not, some part of the re
 order has started depending on the batch size, which is a correctness bug even when the
 logits look close. The one sanctioned exception is the tensor-core decode build
 (`COBALT_BLK1632_MMA=1`, BioMistral-7B): M=1 decodes qkv/o_proj on `mma` with f32 slice
-sums while M>1 keeps the row loop, so the gate there is identical greedy tokens plus a
+sums while M>1 keeps the row loop, so the check there is identical greedy tokens plus a
 0.5 bound on max |logit diff| (measured 0.09–0.14, one bf16 ulp at these magnitudes).
-An exact tie in the reference's top-2 logits counts as agreement in every gate: bf16
+An exact tie in the reference's top-2 logits counts as agreement in every check: bf16
 logits near 16–32 sit on a 0.125 grid and the reference cannot adjudicate a tie; the
 free-running greedy gate may fork at one (prefix must match), and the teacher-forced
 gate is what asserts every decode step.
@@ -247,3 +247,25 @@ prefetched (`COBALT_MMA_SZPRE`, three configurations), and the items above. Meas
 re-learned: interleave shipped / control / candidate in ONE sweep (a build's phase times are not comparable across windows),
 and judge correctness by the oracle verify — the in-kernel-vs-step token match is a near-tie coin flip under the MMA slice
 sums (the shipped build flips it too).
+
+## 7. Tensor-core prefill for the llama family
+
+Decode and prefill are two kernels. For Mistral/Llama artifacts the prefill side is `src/prefill4b/pipeline_llama.py`
+(`PrefillLlama`), a per-op `mma.sync` bf16×W4 GEMM stack with flash attention and one CUDA graph per prompt length, bound to the
+decode runner through `KernelRunner.prefill_fast(ids)` / `generate_fast(ids, n_new)`. It writes K (post-RoPE) and V straight into
+the decode megakernel's cache layout, so decode continues from it with no copy.
+
+The GEMMs read dense 4-bit nibbles plus a per-(row, group) scale/zero table. Both are built one layer ahead into a two-slot
+scratch ring (~120 MB per slot for the 7B, ~200 MB for the 27B) on a low-priority side stream: the BLK1632_4 planes are
+expanded to nibbles, and the fp16 scale / u8 zero arrays are repacked into the GEMM's table. The expansion is exact because
+every zero code is representable, so a pruned position becomes the group's zero code and dequantises to 0.0; the table is
+bit-identical to the host-built one. Holding the tables for every layer instead costs 16 bytes per (row, 128-group), 3.2 GB on
+the 27B, which is why they are streamed too. `weights="resident"`
+expands everything once (+1 byte per weight of memory) and is the speed ceiling; `weights="inloop"` expands inside the GEMM's
+shared-memory pipeline and is a measured negative (bit-identical, ~0.6× — the mainloop is issue-bound).
+
+Knobs: `P4_FLAGS` (compile-time GEMM tiling, default `-DP4_STAGES_PS=3` for this stack), `P4_RASTER` (1 = m-tile-fastest CTA
+order; needed when a weight matrix exceeds L2), `P4_SIDE_PRIO` (1 = expansion on the lowest-priority stream), `P4_SPLITS` /
+`P4_AUTOSPLIT` (split-K per matrix; only down_proj=2 pays). Prompts longer than the sliding window are refused. Offset prefill
+(pos0 > 0, appending to positions already in the KV cache) is what the prompt cache uses
+(`src/prod/prefix_cache.py`); batch > 1 is not wired. Serving and the latency client: REPRODUCTION.md §11.
